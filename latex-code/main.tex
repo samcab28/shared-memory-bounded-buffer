@@ -1,0 +1,521 @@
+% Technical report -- Process-Shared Bounded Buffer
+% Compile with pdflatex or tectonic. Class: IEEEtran (conference).
+%
+% Required figure files in figures/ :
+%   throughput.png, latency_mean.png, latency_p95.png,
+%   wait_space.png, wait_data.png
+% The architecture and state-machine figures are drawn with TikZ.
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{textcomp}
+\usepackage{tikz}
+\usetikzlibrary{positioning,topaths}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  framerule=0.2pt,
+  xleftmargin=2pt,
+  xrightmargin=2pt,
+  aboveskip=4pt,
+  belowskip=2pt,
+  breaklines=true,
+  escapechar=|
+}
+
+%--------------------------------------------------------------------
+% EXPERIMENT ENVIRONMENT -- replace the four values below with the
+% output of: lscpu | uname -a | gcc --version
+%--------------------------------------------------------------------
+\newcommand{\envcpu}{CPU MODEL, CORES/THREADS, BASE FREQUENCY, RAM}
+\newcommand{\envos}{LINUX DISTRIBUTION AND VERSION, KERNEL VERSION}
+\newcommand{\envgcc}{GCC VERSION}
+\newcommand{\envlibc}{GLIBC VERSION}
+
+\begin{document}
+
+\title{Process-Shared Bounded Buffer with Orderly Shutdown:\\
+Design, Verification and Experimental Evaluation}
+
+\author{
+\IEEEauthorblockN{1\textsuperscript{st} Samir Cabrera}
+  \IEEEauthorblockA{
+    \textit{School of Computer Engineering} \\
+    \textit{Costa Rica Institute of Technology} \\
+    Alajuela, Costa Rica \\ scabrera@estudiantec.cr
+}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Andres Chavarria}
+  \IEEEauthorblockA{
+    \textit{School of Computer Engineering} \\
+    \textit{Costa Rica Institute of Technology} \\
+    San Jose, Costa Rica \\ a.chavarria.3@estudiantec.cr }
+}
+
+\maketitle
+
+\begin{abstract}
+This report presents a system of independent producer and consumer processes that exchange fixed-size messages through a bounded circular buffer in POSIX shared memory. Synchronization relies on one process-shared mutex and four process-shared condition variables placed inside the shared segment. The design enforces FIFO extraction, absence of loss and duplication, and an orderly shutdown protocol with a well-defined cut-off point, a single finisher, and safe resource release. Correctness is supported by explicit invariants, an automated CSV verifier, a test suite covering the twelve required cases plus additional checks, and AddressSanitizer/UndefinedBehaviorSanitizer runs. An experiment over nine combinations of buffer capacity and production/consumption rates measures throughput, latency, waiting time and the cost of logging. In the evaluated configurations, increasing capacity from 1 to 64 raised throughput by 14.5\% under balanced rates, whereas throughput changed by at most 1.2\% when one side dominated; under faster production, mean latency grew from 1.89 to 118.82 ms. The design is related to the semaphore solution of Dijkstra and to the condition-variable discipline of Birrell.
+\end{abstract}
+
+\begin{IEEEkeywords}
+bounded buffer, producer-consumer, POSIX shared memory, process-shared synchronization, orderly shutdown, condition variables
+\end{IEEEkeywords}
+
+%--------------------------------------------------------------------
+\section{Introduction}
+The bounded-buffer problem is the canonical setting for studying cooperation between sequential processes~\cite{dijkstra}. This project adapts it to separate address spaces on a single GNU/Linux machine: N producers and M consumers are independent operating-system processes that find each other by the name of a shared-memory instance. Beyond exclusion and flow control, the system must register participants dynamically, reject new work during shutdown, drain every accepted message, and release the resources only when no participant can still use them.
+
+The contributions of this report are: (i) a synchronization and shutdown protocol with stated predicates, invariants and effect points (Sections~\ref{sec:arch}--\ref{sec:close}); (ii) a verification strategy combining a log-based verifier, a test matrix and sanitizers (Sections~\ref{sec:verif} and~\ref{sec:results}); (iii) an experimental study of capacity and rate effects (Section~\ref{sec:results}); and (iv) a discussion relating the implementation to Dijkstra~\cite{dijkstra} and Birrell~\cite{birrell} and analyzing design decisions (Sections~\ref{sec:readings} and~\ref{sec:decisions}).
+
+The reference environment is 64-bit GNU/Linux with GCC, C17 and POSIX APIs~\cite{posix}. Message persistence, networking and recovery from arbitrary process crashes are out of scope; delivery guarantees apply to participants that follow the protocol and to a normal shutdown.
+
+%--------------------------------------------------------------------
+\section{Architecture and Memory Representation}\label{sec:arch}
+The build produces four executables. \texttt{creator} creates and initializes an instance given a name and a capacity (1--1024). \texttt{producer} and \texttt{consumer} register, exchange messages and write their own CSV log. \texttt{finisher} requests the shutdown, waits for the participants to leave, emits the summary and removes the instance. The code is divided into utility, shared-memory, buffer, logging and metrics modules, plus one source file per executable. Fig.~\ref{fig:arch} shows the processes and the shared segment.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  box/.style={draw, rounded corners=1pt, align=center, inner sep=2pt, minimum height=0.9cm, text width=1.55cm},
+  seg/.style={draw, thick, align=center, inner sep=4pt, text width=7.3cm}]
+\node[box] (cr) at (0,0) {\textbf{creator}\\ init, publish};
+\node[box] (pr) at (2.2,0) {\textbf{producers}\\ RNG, CSV, counters};
+\node[box] (co) at (4.4,0) {\textbf{consumers}\\ RNG, CSV, counters};
+\node[box] (fi) at (6.6,0) {\textbf{finisher}\\ close, summary};
+\node[seg] (sg) at (3.3,-2.5) {%
+  \textbf{POSIX shared-memory segment} \texttt{/<name>} (\texttt{mmap}, process-shared)\\[2pt]
+  mutex $+$ 4 condition variables \hspace{2pt}$|$\hspace{2pt} state, \texttt{ready}, magic\\
+  \texttt{head}, \texttt{tail}, \texttt{count}, \texttt{enqueue\_seq}, \texttt{dequeue\_seq}\\
+  registration tables, metric accumulators, latency histogram\\
+  circular array of \emph{capacity} message slots (indices only)};
+\draw[<->] (cr.south) -- (cr.south |- sg.north);
+\draw[<->] (pr.south) -- (pr.south |- sg.north);
+\draw[<->] (co.south) -- (co.south |- sg.north);
+\draw[<->] (fi.south) -- (fi.south |- sg.north);
+\end{tikzpicture}
+\caption{Architecture: independent processes attached to one POSIX shared-memory segment holding the synchronization primitives, the control state, the per-process metrics and the circular array of message slots. Each participant keeps its RNG, CSV file and local counters in private memory.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Segment layout and resource names}
+Each instance owns exactly one segment named \texttt{/<name>} (1--30 characters from \texttt{[A-Za-z0-9\_.-]}), created with \texttt{shm\_open(O\_CREAT|O\_EXCL)}, sized with \texttt{ftruncate} and mapped with \texttt{mmap}. The mapping address may differ in every process, therefore the segment stores only values and indices, never pointers. Table~\ref{tab:layout} summarizes shared and private data.
+
+\begin{table}[t]
+\caption{Shared and private data}
+\label{tab:layout}
+\centering
+\small
+\begin{tabular}{@{}p{0.30\columnwidth}p{0.62\columnwidth}@{}}
+\toprule
+\textbf{Location} & \textbf{Content}\\
+\midrule
+Shared (segment) & magic, \texttt{ready}, capacity, state; mutex and four condition variables; \texttt{head}, \texttt{tail}, \texttt{count}; global \texttt{enqueue\_seq}/\texttt{dequeue\_seq} counters; accepted/extracted counters; per-role registration and ``id ever used'' tables; active-participant counters; \texttt{closer\_present}; metric accumulators and latency histogram; array of \emph{capacity} message slots\\
+\addlinespace
+Private (process) & mapping address, PRNG state, CSV file handle, local message counters, simulated work\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A data message has a fixed size (64~bytes on LP64) with the fields \texttt{producer\_id}, \texttt{sequence} (per producer, from 1), \texttt{enqueue\_seq} (global, from 1, assigned under the mutex), \texttt{enqueue\_time\_ns} (\texttt{CLOCK\_MONOTONIC}) and a 32-byte payload. The payload is a deterministic function of the message identity, byte $i$ being $(31\,p + 17\,s + 7\,i) \bmod 256$ for producer $p$ and sequence $s$, so any consumer or the verifier can detect alteration. No control messages are used.
+
+\subsection{Creation and publication}
+\texttt{creator} initializes the whole segment (mutex and condition variables with the \texttt{PTHREAD\_PROCESS\_SHARED} attribute, counters, state \texttt{OPEN}) and writes \texttt{ready}$=1$ with release semantics as its last action. Participants attach only if the magic number matches and \texttt{ready} is observed with acquire semantics, so a partially initialized structure is never exposed. If any step fails, \texttt{creator} unlinks only the name it created; an existing instance is rejected without modification because of \texttt{O\_EXCL}.
+
+%--------------------------------------------------------------------
+\section{Synchronization Protocol}\label{sec:sync}
+\subsection{Primitives and predicates}
+A single mutex protects all shared mutable state, which separates \emph{exclusion} from \emph{coordination}~\cite{birrell}. Coordination is expressed by four condition variables, each associated with one predicate (Table~\ref{tab:cv}). Every wait is placed in a \texttt{while} loop that re-evaluates the predicate. Pauses, simulated processing and file writes occur outside the critical section; the data required by a log entry (identity, sequence numbers, occupancy) are captured under the mutex and written afterwards.
+
+\begin{table}[t]
+\caption{Condition variables and wait predicates}
+\label{tab:cv}
+\centering
+\small
+\begin{tabular}{@{}p{0.17\columnwidth}p{0.36\columnwidth}p{0.33\columnwidth}@{}}
+\toprule
+\textbf{Variable} & \textbf{Waiter blocks while} & \textbf{Made true by}\\
+\midrule
+\texttt{not\_full} & producer: \texttt{count == cap \&\& state == OPEN} & consumer pop; close\\
+\texttt{not\_empty} & consumer: \texttt{count == 0 \&\& state == OPEN} & producer push; close\\
+\texttt{lifecycle} & finisher: active participants $>0$ & deregistration\\
+\texttt{pause\_cv} & producer pause: \texttt{state == OPEN} until deadline & close (broadcast)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The pause of a producer is a \texttt{pthread\_cond\_timedwait} on \texttt{pause\_cv} with an absolute deadline. It therefore ends either by timeout or by the shutdown broadcast, without any sleep-based polling. The only timed wait is this simulated pause; no operation of the normal path or of the shutdown polls a flag. The close broadcast issues no artificial permits: a woken waiter always re-evaluates a predicate that reflects the real state (space, message or state change).
+
+\subsection{Pseudocode}
+Listings~\ref{lst:ops} and~\ref{lst:close} give the operations; every statement between lock and unlock runs with the mutex held, and \texttt{wait(cv)} atomically releases and reacquires it.
+
+\begin{lstlisting}[caption={Registration, insertion and extraction.},label={lst:ops},captionpos=b,float=t]
+register(role, id):
+  lock
+  if state != OPEN or used[role][id]: reject
+  else used = registered = true; active[role]++
+  unlock
+
+push(p, seq):
+  lock
+  while count == cap and state == OPEN:
+      wait(not_full)
+  if state != OPEN: unlock; return REJECTED
+  m = slot[tail]; m.enqueue_seq = next_enq++
+  m.time = now(); fill(m, p, seq)    |$\leftarrow$ effect|
+  tail = (tail+1) % cap; count++; accepted++
+  signal(not_empty); unlock; return OK
+
+pop(c):
+  lock
+  while count == 0 and state == OPEN:
+      wait(not_empty)
+  if count == 0: unlock; return DRAINED
+  m = slot[head]; head = (head+1) % cap
+  count--; extracted++; deq = next_deq++ |$\leftarrow$ effect|
+  latency = now() - m.time
+  signal(not_full); unlock; return m
+\end{lstlisting}
+
+\begin{lstlisting}[caption={Orderly shutdown (finisher).},label={lst:close},captionpos=b,float=t]
+close():
+  lock
+  if closer_present: unlock; error "other finisher"
+  if active_consumers == 0 and
+     not (active_producers == 0 and count == 0):
+      unlock; error "no consumer"   (stays OPEN)
+  closer_present = 1
+  state = CLOSING                    |$\leftarrow$ cut-off|
+  broadcast(not_full, not_empty, pause_cv)
+  while active_producers+active_consumers > 0:
+      wait(lifecycle)
+  state = CLOSED; snapshot(accepted, extracted,
+                           pending=count, duration)
+  unlock
+  write summary; shm_unlink(name)
+\end{lstlisting}
+
+\subsection{Invariants and effect points}
+The following invariants hold whenever the mutex is free:
+\begin{itemize}
+\item \textbf{I1:} $0 \le \texttt{count} \le \texttt{capacity}$.
+\item \textbf{I2:} $\texttt{accepted} = \texttt{extracted} + \texttt{count}$; after shutdown $\texttt{count}=0$.
+\item \textbf{I3:} \texttt{enqueue\_seq} and \texttt{dequeue\_seq} are consecutive from 1; since the ring is FIFO, the message with $\texttt{enqueue\_seq}=k$ leaves with $\texttt{dequeue\_seq}=k$.
+\item \textbf{I4:} once \texttt{state} $\ne$ \texttt{OPEN}, no insertion and no registration succeeds.
+\end{itemize}
+An insertion takes effect when \texttt{count} is incremented under the mutex; an extraction when \texttt{count} is decremented and \texttt{dequeue\_seq} is assigned; a registration when the active counter is incremented; the shutdown when \texttt{state} becomes \texttt{CLOSING}. Because the cut-off and all admissions are decided under the same mutex, a concurrent insertion is totally ordered: it is accepted before the cut-off or rejected after it, which answers the case of a producer that obtains space exactly when the shutdown is requested.
+
+\subsection{Absence of deadlock}
+A producer waits only while the buffer is full and open; then messages exist and, if any consumer is registered, one can progress without waiting for any producer. A consumer waits only while the buffer is empty and open; producers never wait for consumers in that situation. No participant waits while holding the mutex (the wait releases it), and the finisher waits on \texttt{lifecycle} without it. After the cut-off every wait predicate becomes false through a broadcast, so every participant terminates. The argument assumes cooperating participants and a scheduler that lets them progress; it provides no fairness among consumers.
+
+%--------------------------------------------------------------------
+\section{Orderly Shutdown}\label{sec:close}
+The instance has the states \texttt{OPEN}, \texttt{CLOSING} and \texttt{CLOSED} (Fig.~\ref{fig:state}). Transitions and admissions are performed under the buffer mutex.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize, >=latex,
+  st/.style={draw, rounded corners=2pt, minimum width=1.5cm, minimum height=0.8cm, align=center}]
+\node[st] (op) at (0,0) {\texttt{OPEN}};
+\node[st] (cl) at (3.2,0) {\texttt{CLOSING}};
+\node[st] (cd) at (6.4,0) {\texttt{CLOSED}};
+\draw[->] (op) -- node[above]{cut-off} node[below]{broadcast} (cl);
+\draw[->] (cl) -- node[above]{all left} node[below]{\texttt{count}=0} (cd);
+\draw[->] (op) to[loop above, looseness=7] node[above, align=center]{rejected: no consumer,\\ other finisher} (op);
+\node[align=center] at (6.4,-1.0) {summary, \texttt{shm\_unlink};\\ name reusable};
+\draw[->] (cd) -- (6.4,-0.62);
+\end{tikzpicture}
+\caption{Instance states and shutdown events: rejected requests keep the instance in \texttt{OPEN}; the transition to \texttt{CLOSING} is the cut-off point.}
+\label{fig:state}
+\end{figure}
+
+\subsubsection*{Admission and precondition}
+Only one finisher may drive a shutdown; a concurrent second request is rejected with an explicit message. In \texttt{OPEN}, the finisher requires at least one registered consumer unless there are no active producers and no pending messages; otherwise it returns an error and the instance remains \texttt{OPEN}, so a consumer can be started and the request repeated.
+
+\subsubsection*{Drain and exit}
+After the cut-off, blocked or pausing producers exit without inserting; consumers keep extracting until the buffer is empty and complete the simulated processing of messages already retrieved; consumers waiting on an empty buffer are woken by the broadcast and leave. Connections in progress are resolved safely: a process that attached before the cut-off but had not yet registered finds a non-\texttt{OPEN} state under the mutex and withdraws.
+
+\subsubsection*{Safe destruction}
+The primitives are not explicitly destroyed. The finisher unlinks the name only when no participant is registered and the state is \texttt{CLOSED}; the segment memory is reclaimed by the system when the last mapping disappears. Hence no process can use a destroyed mutex or condition variable, and a new instance with the same name creates a fresh segment. Termination signals are never used as a shutdown mechanism.
+
+%--------------------------------------------------------------------
+\section{Logging, Metrics and Verification}\label{sec:verif}
+\subsection{Logs and metrics}
+Every producer and consumer writes its own CSV with the columns \texttt{role, id, event, t\_ns, producer\_id, sequence, enqueue\_seq, dequeue\_seq, occupancy}; the events are \texttt{register}, \texttt{insert}, \texttt{extract}, \texttt{corrupt}, \texttt{done} and \texttt{deregister}. Extractions carry the global \texttt{dequeue\_seq}, which reconstructs the real extraction order independently of the order in which files were written.
+
+The finisher emits a summary with accepted, extracted and pending messages; per-process wait and mutex-acquisition times; mean and 95th-percentile latency; throughput; and shutdown duration. All accumulators are updated under the mutex and read after \texttt{CLOSED}. Definitions: \emph{latency} is the extraction instant minus \texttt{enqueue\_time\_ns}, sampled under the mutex; the mean is exact, whereas the p95 is approximated with a log-linear histogram (64 exact buckets, then 64 buckets per power of two, relative error $\le 1.6\%$). \emph{Throughput} is extracted messages divided by the interval from the first operation attempt of any worker to the last extraction. \emph{Shutdown time} spans the transition to \texttt{CLOSING} until all participants have left. The \emph{wait} time measures the interval inside the \texttt{cond\_wait} loop and includes mutex reacquisition after wake-up, so it is not presented as time attributable exclusively to the absence of space or data; the \emph{lock} time covers acquisition before each operation and excludes \texttt{cond\_wait}. Producer pauses and simulated consumer processing are excluded from all waits. Clock reads are monotonic.
+
+\subsection{Pseudo-random pauses}
+Each process seeds a private xorshift64* generator once. For a positive mean $\mu$, pauses are drawn as $-\mu\ln(1-u)$ with $u\in[0,1)$, so the argument of the logarithm lies in $(0,1]$ and $\ln(0)$ is never evaluated; $\mu=0$ disables pauses. The same seed reproduces the local sequence but not the interleaving.
+
+\subsection{Automatic verifier}
+A script cross-checks insertions and extractions by message identity \texttt{(producer\_id, sequence)} and detects duplicates, losses, spurious messages, altered payloads, non-consecutive or repeated \texttt{enqueue\_seq}/\texttt{dequeue\_seq}, FIFO violations (extraction order by \texttt{dequeue\_seq} must follow \texttt{enqueue\_seq}), per-producer order, registration/deregistration balance and agreement with the final summary.
+
+\subsection{Test suite}
+\texttt{make test} runs the twelve core functional cases plus additional checks (verifier robustness, duplicate or reused identifiers and the sanitizer suite), summarized in Tables~\ref{tab:p2_functional_matrix} and~\ref{tab:p2_lifecycle_matrix}, and returns a non-zero code on any failure. The alarm used by the harness only detects lack of progress and does not replace the synchronization of the program. Independent-process cases require Linux; on macOS, process-shared condition variables in separately attached processes hang, so a \texttt{fork}-based variant exercises the same logic and feeds the verifier.
+
+\subsection{Sanitizers and limitations}
+The four executables and the \texttt{fork}-based harness are rebuilt with AddressSanitizer and UndefinedBehaviorSanitizer (\texttt{make asan}) and the whole suite is rerun against them (\texttt{make test-asan}). The final instrumented run completed with \texttt{ALL TESTS PASSED} and no sanitizer diagnostics. These tools do not prove the absence of inter-process data races; that guarantee comes instead from the invariants of Section~\ref{sec:sync}, from the fact that every shared access occurs under a single mutex, and from the interleaving-oriented cases of Tables~\ref{tab:p2_functional_matrix} and~\ref{tab:p2_lifecycle_matrix}. Other limitations: a process that dies while holding the mutex is not recovered, and the pause deadline uses \texttt{CLOCK\_REALTIME}, so only the simulated pauses are sensitive to wall-clock adjustments.
+
+%--------------------------------------------------------------------
+\section{Experimental Results and Analysis}
+\label{sec:results}
+
+\subsection{Experimental Environment}
+All experiments ran on a single machine with the following configuration: CPU and memory: \envcpu; operating system: \envos; compiler: GCC \envgcc{} with glibc \envlibc. The code was built as C17 with \texttt{-std=c17 -Wall -Wextra -Wpedantic -Werror -pthread} and POSIX feature macros. No third-party libraries are used; only the C standard library and POSIX APIs. Logging effects are quantified in Section~\ref{subsec:logging_results}.
+
+\subsection{Functional Verification}
+\label{subsec:functional_verification}
+
+Before examining performance, we verified that messages could be exchanged correctly under different levels of concurrency and that the system could finish without leaving previously accepted messages behind. The latest test suite, executed on October 25, 2026, completed successfully in both the regular build and the builds instrumented with AddressSanitizer and UndefinedBehaviorSanitizer. These tests covered the minimum buffer capacity, producers and consumers waiting on a full or empty buffer, duplicate identifiers, independent instances, shutdown while participants were still active, and concurrent shutdown requests from two finishers. The stress test involved 32 producers and 32 consumers exchanging 6,400 messages, with no losses, duplicates, payload corruption, or FIFO violations reported by the verifier.
+
+The performance evaluation followed nine configurations combining buffer capacities of 1, 8, and 64 messages with three relationships between production and consumption rates. Each configuration used four producers and four consumers, a quota of 200 messages per producer, and was repeated five times with recorded random seeds, giving a total of 45 runs and 36,000 messages. The verification files reported 800 accepted and 800 extracted messages in each run, with no messages left in the buffer after shutdown. We also checked that the aggregate results agreed with the measurements from the individual repetitions, although this experimental evidence does not replace the reasoning about protocol invariants and progress given in Section~\ref{sec:sync}. The functional checks and lifecycle tests are summarized in Tables~\ref{tab:p2_functional_matrix} and~\ref{tab:p2_lifecycle_matrix}, which compare the expected behavior with the outcomes recorded by the verification suite.
+
+\begin{table*}[!t]
+\centering
+\caption{Functional and message-integrity test matrix. Results correspond to the latest successful test suite.}
+\label{tab:p2_functional_matrix}
+\footnotesize
+\renewcommand{\arraystretch}{1.04}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{0.115\textwidth}p{0.205\textwidth}p{0.245\textwidth}p{0.265\textwidth}p{0.057\textwidth}}
+\hline
+\textbf{Test case} & \textbf{Command / configuration} & \textbf{Expected} & \textbf{Obtained} & \textbf{Result} \\
+\hline
+Input validation & Invalid capacities (0, 1025, nonnumeric, overflow); malformed names, IDs, and missing instances & Invalid inputs rejected, with no unintended instance creation & All negative checks rejected as expected; valid creation and instance status passed & PASS \\
+\hline
+Basic FIFO & \texttt{run\_case fifo 8 1 1 1000 0 0} & 1000 messages extracted exactly once, in global FIFO order & 1000 accepted and extracted; zero pending; identity, payload, and FIFO checks passed & PASS \\
+\hline
+Concurrent access & \texttt{run\_case conc 8 4 4 1000 0 0} & 4000 messages preserved under four producers and four consumers & 4000 accepted and extracted; zero pending; no loss, duplication, or FIFO violation & PASS \\
+\hline
+Minimum capacity & \texttt{run\_case cap1 1 4 4 250 0 0} & Progress and FIFO preservation with a one-slot buffer & 1000 accepted and extracted; zero pending; verification passed & PASS \\
+\hline
+Full buffer & Capacity 4; start one producer (100 messages), then one consumer & Producer blocks when full and resumes when space becomes available & Producer observed blocked at count 4, then resumed; all 100 messages extracted and verified & PASS \\
+\hline
+Empty buffer & Capacity 4; start two consumers, then one producer (50 messages) & Consumers block while empty and resume after insertion & Consumers remained active while waiting, then exited after production and shutdown; FIFO verified & PASS \\
+\hline
+Stress & \texttt{run\_case stress 8 32 32 200 0 0} & 32 producers and 32 consumers progress without message corruption or deadlock & 6400 messages accepted and extracted; zero pending; FIFO and payload checks passed & PASS \\
+\hline
+\end{tabular}
+\end{table*}
+
+\begin{table*}[!t]
+\centering
+\caption{Shutdown, isolation, and verification test matrix. Results correspond to the latest successful test suite.}
+\label{tab:p2_lifecycle_matrix}
+\footnotesize
+\renewcommand{\arraystretch}{1.04}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{0.115\textwidth}p{0.205\textwidth}p{0.245\textwidth}p{0.265\textwidth}p{0.057\textwidth}}
+\hline
+\textbf{Test case} & \textbf{Command / configuration} & \textbf{Expected} & \textbf{Obtained} & \textbf{Result} \\
+\hline
+Active shutdown & Capacity 4; four producers, two consumers; request shutdown during activity & Stop accepting new messages, drain accepted messages, release resources & Drain completed with zero pending; message verifier and lifecycle cut-off audit passed & PASS \\
+\hline
+Empty shutdown & Three waiting consumers; also test an instance with no workers & Wake waiting consumers and remove the instance without hanging & All three consumers exited; worker-free instance closed and became unavailable by name & PASS \\
+\hline
+No-consumer guard & Start producer without a consumer; request shutdown, then add consumer & Reject unsafe close and preserve OPEN; subsequently allow successful close & Initial close rejected, OPEN preserved; closing after consumer joined succeeded; messages verified & PASS \\
+\hline
+Duplicate IDs & Attempt a second live consumer ID and reuse a finished producer ID & Reject both conflicting registrations while other work proceeds & Both duplicate or reused IDs rejected; original participant completed and instance closed & PASS \\
+\hline
+Isolation and reuse & Two simultaneous instances, 300 and 500 messages; recreate an instance after close & Independent counters and resources; safe reuse after removal & Both instances verified separately (300 and 500 extractions); recreation and subsequent closure succeeded & PASS \\
+\hline
+Lifecycle races & Two concurrent finishers; attempted late joins during shutdown & Exactly one finisher succeeds; no hang; valid lifecycle ordering & Exactly one finisher succeeded; FIFO and lifecycle audits passed & PASS \\
+\hline
+Verifier robustness & Deliberately remove, duplicate, and corrupt logged events & Verifier rejects each tampered data set & All three tampered-log variants were detected and rejected & PASS \\
+\hline
+Sanitizer suite & \texttt{make test-asan} using AddressSanitizer and UBSan & Tests complete without reported sanitizer diagnostics & Entire instrumented functional suite ended with \texttt{ALL TESTS PASSED} & PASS \\
+\hline
+\end{tabular}
+\end{table*}
+
+\subsection{Throughput and Message Latency}
+\label{subsec:throughput_latency}
+
+For each run, throughput was calculated as the number of extracted messages divided by the interval between the first participant starting an operation and the final extraction. Message latency measures the elapsed time between the insertion and extraction of the same message, while the 95th percentile, or P95, was estimated using the log-linear histogram implemented in the program. Table~\ref{tab:p2_performance} reports the mean and standard deviation across the five repetitions. The P95 column gives the mean of the five per-run percentile estimates rather than the percentile of all latency samples combined.
+
+\begin{table*}[!t]
+\centering
+\caption{Throughput and latency for the nine experimental configurations. Results are the mean $\pm$ standard deviation of five repetitions, except P95, which is the mean of the per-run percentile estimates.}
+\label{tab:p2_performance}
+\footnotesize
+\setlength{\tabcolsep}{8pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{lcccc}
+\hline
+\textbf{Scenario} & \textbf{Capacity} & \textbf{Throughput (msg/s)} & \textbf{Mean latency (ms)} & \textbf{P95 (ms)} \\
+\hline
+Faster production  & 1  & $513.74\pm19.31$ & $1.888\pm0.070$   & 5.721 \\
+                   & 8  & $508.14\pm17.55$ & $15.504\pm0.536$  & 25.087 \\
+                   & 64 & $507.79\pm17.14$ & $118.816\pm4.918$ & 151.624 \\
+\hline
+Faster consumption & 1  & $461.50\pm24.12$ & $0.050\pm0.004$   & 0.062 \\
+                   & 8  & $461.56\pm24.04$ & $0.057\pm0.007$   & 0.066 \\
+                   & 64 & $462.00\pm23.73$ & $0.054\pm0.008$   & 0.068 \\
+\hline
+Balanced           & 1  & $636.76\pm30.75$ & $0.672\pm0.043$   & 2.821 \\
+                   & 8  & $693.86\pm35.13$ & $4.333\pm0.590$   & 12.465 \\
+                   & 64 & $729.29\pm36.75$ & $12.441\pm5.816$  & 30.828 \\
+\hline
+\end{tabular}
+\end{table*}
+
+The results show that a larger buffer does not necessarily lead to higher throughput. When producers operate faster than consumers, throughput changes from 513.74 to 507.79 messages per second as capacity increases from 1 to 64, a difference of approximately $-1.16\,\%$ that is small compared with the variation between repetitions. Under these conditions, the rate at which messages leave the buffer is mainly constrained by the consumers: with four consumers and a mean processing time of 8~ms, their combined capacity is about 500 messages per second, which matches the measured value. Additional space therefore allows more messages to accumulate without meaningfully increasing the rate at which they are processed. Throughput also remains nearly constant in the faster-consumption scenario, at approximately 461 messages per second, because in that case production is the limiting stage (four producers with a mean pause of 8~ms) and consumers frequently have to wait for new messages to become available.
+
+The balanced scenario behaves differently, with throughput increasing from 636.76 to 729.29 messages per second, an observed improvement of $14.53\,\%$ between the smallest and largest capacities. Because pauses are exponentially distributed, both stages fluctuate around their mean rate, and the additional buffer space gives both groups of processes more room to absorb these fluctuations without repeatedly stopping for unavailable space or data. This benefit comes with a longer time spent by messages in the queue. Figs.~\ref{fig:p2_performance} and~\ref{fig:p2_p95} show how the change in throughput compares with the corresponding latency measurements.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.485\textwidth]{figures/throughput.png}\hfill
+\includegraphics[width=0.485\textwidth]{figures/latency_mean.png}
+\caption{Throughput (left) and mean message latency (right) as a function of buffer capacity. Error bars show the standard deviation across five repetitions.}
+\label{fig:p2_performance}
+\end{figure*}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/latency_p95.png}
+\caption{95th-percentile message latency as a function of buffer capacity for the three workload scenarios (mean of the five per-run histogram estimates).}
+\label{fig:p2_p95}
+\end{figure}
+
+In the faster-production scenario, mean latency rises from 1.888 to 118.816 ms when capacity grows from 1 to 64, which is almost a 63-fold increase without a comparable improvement in throughput. The P95 follows the same pattern, reaching 151.624 ms at capacity 64 compared with 5.721 ms at capacity 1, indicating that the increase in waiting time is not confined to a handful of isolated messages. A similar trade-off appears in the balanced scenario, while latency remains on the order of a few tens of microseconds in the faster-consumption scenario for all three capacities. Since the P95 is obtained from a histogram with log-linear resolution, the implementation documents a quantization bound of $1.6\,\%$, and these estimates should not be described as exact percentiles obtained by sorting every individual latency.
+
+\subsection{Blocking and Message Accumulation}
+\label{subsec:blocking_results}
+
+The recorded waiting times help explain the throughput and latency trends by showing which participants were most often unable to proceed. Table~\ref{tab:p2_waits} presents the waiting time accumulated by the four producers or four consumers in each run, together with the total mutex-acquisition time and shutdown duration. These accumulated times should not be mistaken for the wall-clock duration of a run, since several processes may be waiting at the same time and a condition-variable wait also includes the time needed to reacquire the mutex after waking up.
+
+\begin{table*}[!t]
+\centering
+\caption{Accumulated waiting times, mutex-acquisition time, and shutdown duration, averaged over five repetitions per configuration.}
+\label{tab:p2_waits}
+\footnotesize
+\setlength{\tabcolsep}{7pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{lccccc}
+\hline
+\textbf{Scenario} & \textbf{Capacity} & \textbf{Space wait (s)} & \textbf{Data wait (s)} & \textbf{Mutex (ms)} & \textbf{Shutdown (ms)} \\
+\hline
+Faster production  & 1  & 4.428 & 0.061 & 0.249 & 5.716 \\
+                   & 8  & 4.409 & 0.038 & 0.403 & 14.232 \\
+                   & 64 & 3.952 & 0.010 & 0.419 & 123.354 \\
+\hline
+Faster consumption & 1  & 0.004 & 5.340 & 0.321 & 0.148 \\
+                   & 8  & 0.000 & 5.340 & 0.316 & 0.153 \\
+                   & 64 & 0.000 & 5.330 & 0.343 & 0.157 \\
+\hline
+Balanced           & 1  & 0.636 & 1.103 & 0.416 & 1.662 \\
+                   & 8  & 0.210 & 0.713 & 0.281 & 0.182 \\
+                   & 64 & 0.000 & 0.462 & 0.248 & 1.049 \\
+\hline
+\end{tabular}
+\end{table*}
+
+When production is faster, producers accumulate between 3.95 and 4.43 seconds of waiting for space, while consumers spend much less time waiting for data. The opposite pattern appears when consumption is faster, as consumers accumulate about 5.33 seconds waiting for messages and increasing the capacity barely changes this value. The balanced scenario shows the clearest improvement, with waiting for space falling from 0.636 seconds to zero and waiting for data decreasing by approximately $58\,\%$. These changes agree with the throughput improvement observed under balanced rates and suggest that a larger buffer reduces some sources of blocking, although it cannot remove a bottleneck determined by the relative production and consumption rates.
+
+As an additional check, multiplying throughput by mean message latency provides an approximate average number of messages in the buffer through the relationship $\overline{N}\approx\lambda\overline{L}$. In the faster-production scenario with capacity 64, this product is close to 60 messages, compared with approximately one message at capacity 1. This is an indirect estimate based on run-level averages and the particular throughput measurement window rather than a continuous measurement of queue occupancy, but it is consistent with the accumulation suggested by the latency and waiting-time results. Fig.~\ref{fig:p2_waits} illustrates how additional capacity mainly reduces waiting for space, while having little effect on consumers waiting for data when production is relatively slow.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.485\textwidth]{figures/wait_space.png}\hfill
+\includegraphics[width=0.485\textwidth]{figures/wait_data.png}
+\caption{Accumulated waiting time for available space (left) and data (right). Error bars show the standard deviation across five repetitions.}
+\label{fig:p2_waits}
+\end{figure*}
+
+\subsection{Orderly Shutdown and Lifecycle Traceability}
+\label{subsec:shutdown_results}
+
+Shutdown measurements were collected after explicitly recording the transitions through \texttt{OPEN}, \texttt{CLOSING}, and \texttt{CLOSED}, together with a timestamp taken after the finisher released the shared resource. The 45 summaries were checked to confirm that these timestamps appeared in the expected order, that the accepted-message counter did not increase after the transition to \texttt{CLOSING}, and that all runs finished with the number of accepted messages equal to the number of extracted messages and no messages pending in the buffer.
+
+Shutdown duration was measured from the beginning of \texttt{CLOSING} until completion of the resource release carried out by the finisher. In the faster-production scenario with capacity 64, the mean shutdown duration reached 123.354 ms and an average of 57.6 messages were still in the buffer when shutdown began, whereas no messages were pending at that point with capacity 1. This helps explain why a larger buffer can extend the draining phase when production outpaces consumption, since the protocol must allow previously accepted messages to be extracted before its resources are removed. In the remaining configurations, the buffer was empty when \texttt{CLOSING} began, except for one faster-production run at capacity 8 that still contained two messages.
+
+\subsection{Impact of Event Logging}
+\label{subsec:logging_results}
+
+To examine the cost of instrumentation, we performed 30 additional runs at capacity 8, covering the three workload scenarios and five pairs of repetitions with CSV logging enabled and disabled. The same random seeds and message counts were used within each pair, while the internal counters remained available in both modes. Table~\ref{tab:p2_logging} shows the mean throughput for each mode and the percentage change calculated separately for each pair before averaging the five changes.
+
+\begin{table}[!t]
+\centering
+\caption{Throughput with CSV logging enabled and disabled. The paired change is the mean $\pm$ standard deviation across five pairs.}
+\label{tab:p2_logging}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.13}
+\begin{tabular}{lccc}
+\hline
+\textbf{Scenario} & \shortstack{\textbf{CSV on}\\\textbf{(msg/s)}} & \shortstack{\textbf{CSV off}\\\textbf{(msg/s)}} & \shortstack{\textbf{Paired}\\\textbf{change (\%)}} \\
+\hline
+Faster production  & 507.92 & 508.01 & $-0.017\pm0.160$ \\
+Faster consumption & 461.81 & 461.35 & $+0.101\pm0.118$ \\
+Balanced           & 693.44 & 695.00 & $-0.189\pm0.971$ \\
+\hline
+\end{tabular}
+\end{table}
+
+Across all three scenarios, the mean throughput difference between logging modes remained below $0.2\,\%$ in absolute value and did not reveal a consistent slowdown associated with CSV output. Nevertheless, differences between individual repetitions and the changes observed in some latency measurements make it inappropriate to conclude that logging has no cost at all. A more defensible interpretation is that, for the workloads studied and with file writing performed outside the critical section, the impact on throughput was small relative to the observed experimental variation. The sample of five pairs per scenario is also too limited to extend this conclusion to workloads with different message sizes or operation rates.
+
+Taken together, the tests show that the implementation preserved the messages and completed shutdown under the evaluated conditions, while its performance depended mainly on the relationship between production and consumption rates. Increasing capacity improved throughput when the rates were balanced, but with faster production it primarily shifted waiting from producers to messages stored in the buffer and lengthened the draining phase. Buffer capacity should therefore be selected with throughput, latency, and shutdown cost in mind rather than being increased without considering the workload.
+
+%--------------------------------------------------------------------
+\section{Relation to the Reading Material}\label{sec:readings}
+\subsection{Dijkstra}
+Following Sections~3.2, 3.3, 4.1 and 4.3 of~\cite{dijkstra}, the bounded buffer is solved with a semaphore initialized to the capacity (free slots), a semaphore initialized to zero (available messages), and a binary semaphore for exclusion of the buffer manipulation. Permits express resources (space and messages), while exclusion protects the indices. The order of the operations matters: a producer must obtain a free-slot permit \emph{before} the exclusion permit; reversing the order lets a producer sleep on a full buffer while holding the exclusion that a consumer needs, producing deadlock. Moreover, the sum of the two counting semaphores equals the capacity only at quiescent points: a producer that has taken a free-slot permit but has not yet published the message holds a slot counted by neither semaphore, so the instantaneous sum is lower than the capacity while operations are in progress. The present design avoids this accounting problem because the single variable \texttt{count} is changed only under the mutex and satisfies I1 and I2 at every observable instant.
+
+\subsection{Birrell}
+From Birrell~\cite{birrell} (the sections on mutexes and on condition variables, Sections~4 and~5 of the report), the implementation adopts: (i) one mutex guarding the invariants, separated from the condition variables that schedule access; (ii) every wait inside a \texttt{while} that re-tests the predicate, which tolerates spurious wake-ups and competing waiters; (iii) \texttt{signal} on the normal path, because each push or pop enables at most one participant of the opposite kind, and \texttt{broadcast} for shutdown, where all waiters must re-evaluate; and (iv) no waiting while holding resources required by whoever can satisfy the wait. The main difference between threads and processes is that the primitives must be configured as process-shared and located in memory mapped by all participants, mapped addresses are per-process, and the lifetime of the primitives is bound to the segment, not to a process, which is why destruction is tied to the withdrawal of every participant.
+
+\subsection{Semaphores versus mutex with condition variables}
+With semaphores, shutdown would need extra permits to wake each blocked participant, which must then be distinguished from permits for real messages or slots, and the compound predicate ``full and still open'' cannot be read directly. Mutex plus condition variables express the state, the predicates and the shutdown in one place. The semaphore version was not implemented.
+
+%--------------------------------------------------------------------
+\section{Design Decisions}\label{sec:decisions}
+
+\begin{enumerate}
+\item \textbf{Locking granularity.}
+A single process-shared mutex protects the circular buffer, participant registrations, counters, and lifecycle state. Each insertion or extraction handles one 64-byte message, so this coarse-grained approach keeps the critical sections short and makes the synchronization invariants easier to establish. Its principal drawback is that concurrent operations must serialize on the same mutex. Across the nine experimental configurations, the sum of the mean mutex-acquisition times was approximately 3.0 ms, about 0.0094\% of the corresponding 32.036 s of accumulated producer and consumer condition-variable waits (Table~\ref{tab:p2_waits}). This ratio compares two accumulated timing metrics; it is not a percentage of total execution time, and the acquisition metric excludes mutex reacquisition within condition-variable waits. Separate head and tail locks could reduce serialization, but would complicate the atomic shutdown cut-off and the consistency of shared counters.
+
+\item \textbf{Buffer size.}
+Buffer capacity determines how much temporary imbalance between production and consumption can be absorbed, at the expense of memory and potential queueing delay (Section~\ref{sec:results}). Increasing capacity from 1 to 64 improved mean throughput by 14.53\% in the balanced scenario, from 636.76 to 729.29 messages/s. In contrast, throughput remained nearly unchanged when either production or consumption was faster. Under faster production, mean message latency rose from 1.888 to 118.816 ms as the larger buffer allowed messages to accumulate. Capacity therefore presents a workload-dependent trade-off rather than a uniform throughput improvement.
+
+\item \textbf{Wait mechanism.}
+Blocking condition-variable waits allow producers to sleep when the buffer is full and consumers to sleep when it is empty, rather than polling shared state. Producer pauses use an interruptible timed wait so that a shutdown broadcast can end the pause promptly. Predicate checks are performed in loops under the mutex to tolerate spurious wake-ups and changing state. The protocol does not guarantee fair wake-up ordering among producers or consumers.
+
+\item \textbf{Cost of logs.}
+Each worker maintains a separate CSV event log, and file writes occur outside the shared-memory critical section. In five paired repetitions per workload at capacity 8, the mean throughput changes with logging enabled were $-0.017\%$ for faster production, $+0.101\%$ for faster consumption, and $-0.189\%$ for balanced rates (Table~\ref{tab:p2_logging}). No consistent throughput penalty was observed in these workloads, although the measurements do not establish that file I/O and instrumentation are cost-free.
+
+\item \textbf{Shutdown complexity.}
+The transition from \texttt{OPEN} to \texttt{CLOSING} establishes an atomic cut-off for accepting new messages, while a single finisher, the requirement for an available consumer when draining is needed, and participant lifecycle tracking coordinate termination. These mechanisms add shared state and synchronization rules, but allow previously accepted messages to be drained before resources are released. The final invariant $\texttt{accepted}=\texttt{extracted}$, together with an empty buffer, was satisfied in all 45 primary experimental runs. At capacity 64 under faster production, an average of 57.6 messages remained at the cut-off, contributing to a mean shutdown duration of 123.354 ms.
+\end{enumerate}
+
+%--------------------------------------------------------------------
+No third-party code is reused: the implementation relies only on the C standard library and POSIX APIs.
+
+%--------------------------------------------------------------------
+\section{Conclusions}
+The system satisfies the specified interface and protocol: independent processes, a shared-memory buffer with fixed-size messages, a single-mutex and four-condition-variable protocol, and an orderly shutdown with a precise cut-off that drains accepted messages before releasing resources. Verification combined invariants, an identity-based log verifier, a test suite covering the twelve required cases plus additional checks, and sanitizer runs, with Linux as the reference platform. The experimental results show that increasing buffer capacity from 1 to 64 messages improved throughput by 14.53\% under balanced workloads, while offering negligible throughput benefits when production or consumption rates dominated. Under faster production, the larger buffer substantially increased mean message latency, from 1.888 to 118.816 ms, demonstrating the trade-off between buffering capacity and message waiting time. The impact of CSV logging on throughput remained small, with mean paired differences ranging from $-0.189\%$ to $+0.101\%$ across the evaluated scenarios. The main limitations include the absence of recovery from process failures, non-fair wake-up behavior, and the histogram-based approximation of the 95th-percentile latency.
+
+%--------------------------------------------------------------------
+\begin{thebibliography}{1}
+\bibitem{dijkstra}
+E. W. Dijkstra, ``Cooperating Sequential Processes,'' EWD123, 1965. Edsger W. Dijkstra Archive, University of Texas at Austin. [Online]. Available: https://www.cs.utexas.edu/\textasciitilde EWD/transcriptions/EWD01xx/EWD123.html
+
+\bibitem{birrell}
+A. D. Birrell, ``An Introduction to Programming with Threads,'' SRC Research Report 35, Digital Equipment Corporation, Jan. 6, 1989. [Online]. Available: https://birrell.org/andrew/papers/035-Threads.pdf
+
+\bibitem{posix}
+IEEE and The Open Group, ``POSIX.1-2017 (IEEE Std 1003.1-2017), Base Specifications, Issue 7,'' 2018.
+\end{thebibliography}
+
+\end{document}

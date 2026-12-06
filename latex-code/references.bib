@@ -1,0 +1,188 @@
+% =============================================================================
+% references.bib
+% Project: P-core / E-core scheduling control, macOS vs. Linux
+% Every entry below was checked on 2026-10-26 against publisher, repository,
+% proceedings or dblp metadata (title, authors, venue, year, pages, DOI).
+% Entries whose DOI or metadata could not be confirmed were removed.
+% Keys follow: firstauthorYEARtopic.
+% =============================================================================
+
+% ---------------------------------------------------------------------------
+% Foundations of asymmetric multicore scheduling
+% ---------------------------------------------------------------------------
+
+@inproceedings{saez2010camp,
+  author    = {Saez, Juan Carlos and Prieto, Manuel and Fedorova, Alexandra and Blagodurov, Sergey},
+  title     = {A Comprehensive Scheduler for Asymmetric Multicore Systems},
+  booktitle = {Proc. 5th European Conf. Computer Systems (EuroSys '10)},
+  address   = {Paris, France},
+  publisher = {ACM},
+  pages     = {139--152},
+  year      = {2010},
+  doi       = {10.1145/1755913.1755929}
+}
+
+@article{zhuravlev2012survey,
+  author    = {Zhuravlev, Sergey and Saez, Juan Carlos and Blagodurov, Sergey and Fedorova, Alexandra and Prieto, Manuel},
+  title     = {Survey of Scheduling Techniques for Addressing Shared Resources in Multicore Processors},
+  journal   = {ACM Computing Surveys},
+  volume    = {45},
+  number    = {1},
+  articleno = {4},
+  numpages  = {28},
+  year      = {2012},
+  doi       = {10.1145/2379776.2379780}
+}
+
+% ---------------------------------------------------------------------------
+% Linux scheduler behavior and hybrid (Intel P/E) processors
+% ---------------------------------------------------------------------------
+
+@inproceedings{lozi2016wasted,
+  author    = {Lozi, Jean-Pierre and Lepers, Baptiste and Funston, Justin and Gaud, Fabien and Qu{\'e}ma, Vivien and Fedorova, Alexandra},
+  title     = {The {Linux} Scheduler: A Decade of Wasted Cores},
+  booktitle = {Proc. 11th European Conf. Computer Systems (EuroSys '16)},
+  address   = {London, U.K.},
+  publisher = {ACM},
+  articleno = {1},
+  numpages  = {16},
+  year      = {2016},
+  doi       = {10.1145/2901318.2901326}
+}
+
+@inproceedings{saez2022threaddirector,
+  author    = {Saez, Juan Carlos and Prieto-Matias, Manuel},
+  title     = {Evaluation of the {Intel Thread Director} Technology on an {Alder Lake} Processor},
+  booktitle = {Proc. 13th ACM SIGOPS Asia-Pacific Workshop on Systems (APSys '22)},
+  address   = {Singapore},
+  publisher = {ACM},
+  pages     = {61--67},
+  year      = {2022},
+  doi       = {10.1145/3546591.3547532}
+}
+
+@article{bilbao2023pmcsched,
+  author    = {Bilbao, Carlos and Saez, Juan Carlos and Prieto-Matias, Manuel},
+  title     = {Flexible System Software Scheduling for Asymmetric Multicore Systems with {PMCSched}: A Case for {Intel Alder Lake}},
+  journal   = {Concurrency and Computation: Practice and Experience},
+  volume    = {35},
+  number    = {25},
+  pages     = {e7814},
+  year      = {2023},
+  doi       = {10.1002/cpe.7814}
+}
+
+@inproceedings{bilbao2023rapid,
+  author    = {Bilbao, Carlos and Saez, Juan Carlos and Prieto-Matias, Manuel},
+  title     = {Rapid Development of {OS} Support with {PMCSched} for Scheduling on Asymmetric Multicore Systems},
+  booktitle = {Euro-Par 2022: Parallel Processing Workshops},
+  series    = {Lecture Notes in Computer Science},
+  publisher = {Springer},
+  year      = {2023},
+  doi       = {10.1007/978-3-031-31209-0_14}
+}
+
+@article{rotem2022alderlake,
+  author    = {Rotem, Efraim and Yoaz, Adi and Rappoport, Lihu and Robinson, Stephen J. and Mandelblat, Julius Yuli and Gihon, Arik and Weissmann, Eliezer and Chabukswar, Rajshree and Basin, Vadim and Fenger, Russell and Gupta, Monica and Yasin, Ahmad},
+  title     = {{Intel Alder Lake} {CPU} Architectures},
+  journal   = {IEEE Micro},
+  volume    = {42},
+  number    = {3},
+  pages     = {13--19},
+  month     = {May},
+  year      = {2022},
+  doi       = {10.1109/MM.2022.3164338}
+}
+
+@inproceedings{galante2025pin,
+  author    = {Galante, Guilherme and Oyamada, Marcio Seiji},
+  title     = {To Pin or not to Pin: That is the Question},
+  booktitle = {Proc. 26th Symp. High Performance Computing Systems (SSCAD)},
+  address   = {Bonito, MS, Brazil},
+  publisher = {Sociedade Brasileira de Computa{\c{c}}{\~a}o},
+  pages     = {470--481},
+  year      = {2025},
+  doi       = {10.5753/sscad.2025.16763}
+}
+
+% ---------------------------------------------------------------------------
+% Apple Silicon: scheduling, performance and power measurement
+% ---------------------------------------------------------------------------
+
+@article{mikh2025stochastic,
+  author    = {Mikh, Bohdan and Korchak, Yuriy},
+  title     = {Stochastic Analysis of {CPU} Scheduling in {Apple M-Series}},
+  journal   = {Electronics and Information Technologies},
+  number    = {31},
+  pages     = {19--30},
+  year      = {2025},
+  issn      = {2224-0888},
+  doi       = {10.30970/eli.31.2}
+}
+
+@misc{hubner2025apple,
+  author        = {H{\"u}bner, Paul and Hu, Andong and Peng, Ivy and Markidis, Stefano},
+  title         = {Apple vs. Oranges: Evaluating the {Apple Silicon M-Series SoCs} for {HPC} Performance and Efficiency},
+  year          = {2025},
+  eprint        = {2502.05317},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AR},
+  doi           = {10.48550/arXiv.2502.05317}
+}
+
+% ---------------------------------------------------------------------------
+% Energy-aware management and measurement on heterogeneous processors
+% ---------------------------------------------------------------------------
+
+@misc{smejkal2024emapper,
+  author        = {Smejkal, Till and Khasanov, Robert and Castrillon, Jeronimo and H{\"a}rtig, Hermann},
+  title         = {{E-Mapper}: Energy-Efficient Resource Allocation for Traditional Operating Systems on Heterogeneous Processors},
+  year          = {2024},
+  eprint        = {2406.18980},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.OS},
+  doi           = {10.48550/arXiv.2406.18980}
+}
+
+@article{mascitti2021blcbs,
+  author    = {Mascitti, Agostino and Cucinotta, Tommaso and Marinoni, Mauro and Abeni, Luca},
+  title     = {Dynamic Partitioned Scheduling of Real-Time Tasks on {ARM big.LITTLE} Architectures},
+  journal   = {Journal of Systems and Software},
+  volume    = {173},
+  pages     = {110886},
+  year      = {2021},
+  doi       = {10.1016/j.jss.2020.110886}
+}
+
+@inproceedings{holmbacka2017workload,
+  author    = {Holmbacka, Simon and Keller, J{\"o}rg},
+  title     = {Workload Type-Aware Scheduling on {big.LITTLE} Platforms},
+  booktitle = {Algorithms and Architectures for Parallel Processing (ICA3PP 2017)},
+  series    = {Lecture Notes in Computer Science},
+  publisher = {Springer},
+  pages     = {3--17},
+  year      = {2017},
+  doi       = {10.1007/978-3-319-65482-9_1}
+}
+
+@article{khan2018rapl,
+  author    = {Khan, Kashif Nizam and Hirki, Mikael and Niemi, Tapio and Nurminen, Jukka K. and Ou, Zhonghong},
+  title     = {{RAPL} in Action: Experiences in Using {RAPL} for Power Measurements},
+  journal   = {ACM Trans. Modeling and Performance Evaluation of Computing Systems},
+  volume    = {3},
+  number    = {2},
+  articleno = {9},
+  pages     = {1--26},
+  year      = {2018},
+  doi       = {10.1145/3177754}
+}
+
+@inproceedings{cunningham2024papi,
+  author    = {Cunningham, W. E. and Weaver, V. M.},
+  title     = {Performance Measurement on Heterogeneous Processors with {PAPI}},
+  booktitle = {Proc. SC24 Workshops (SC24-W), Int. Conf. High Performance Computing, Networking, Storage and Analysis},
+  publisher = {IEEE},
+  pages     = {1551--1561},
+  year      = {2024},
+  doi       = {10.1109/SCW63240.2024.00195}
+}

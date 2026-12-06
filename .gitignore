@@ -1,0 +1,16 @@
+# Build output
+bin/
+*.o
+*.a
+*.dSYM/
+__pycache__/
+.ipynb_checkpoints/
+
+# LaTeX build files
+*.aux
+*.bbl
+*.blg
+*.synctex.gz
+
+# OS
+.DS_Store
